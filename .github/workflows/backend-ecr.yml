@@ -20,9 +20,11 @@ env:
   ECR_REGISTRY: 630583674003.dkr.ecr.us-east-1.amazonaws.com
 
 jobs:
+
   build-and-push:
-    name: Build ${{ matrix.service }}
+    name: Build and Push ${{ matrix.service }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     strategy:
       fail-fast: false
@@ -38,43 +40,137 @@ jobs:
           - supplier-service
 
     steps:
+
+      # Step 1: Checkout source code
       - name: Checkout backend repository
         uses: actions/checkout@v4
 
+      # Step 2: Display execution details
       - name: Verify GitHub execution context
         run: |
           echo "Repository: $GITHUB_REPOSITORY"
           echo "Branch: $GITHUB_REF"
           echo "Service: ${{ matrix.service }}"
-          echo "Image tag: ${{ inputs.image_tag }}"
+          echo "Image Tag: ${{ inputs.image_tag }}"
 
-      - name: Configure AWS credentials using OIDC
+      # Step 3: Setup Java 17 for Java microservices
+      - name: Setup Java 17
+        if: matrix.service != 'notification-service'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: ${{ matrix.service }}/pom.xml
+
+      # Step 4: Compile Java application using Maven
+      - name: Build Java application
+        if: matrix.service != 'notification-service'
+        run: |
+          SERVICE="${{ matrix.service }}"
+
+          echo "=================================="
+          echo "Building Java service: $SERVICE"
+          echo "=================================="
+
+          mvn -B \
+            -f "$SERVICE/pom.xml" \
+            clean package \
+            -DskipTests
+
+      # Step 5: Verify generated JAR
+      - name: Verify generated JAR
+        if: matrix.service != 'notification-service'
+        run: |
+          SERVICE="${{ matrix.service }}"
+
+          echo "Checking generated JAR for $SERVICE"
+
+          ls -lh "$SERVICE/target/"
+
+          JAR_COUNT=$(find "$SERVICE/target" \
+            -maxdepth 1 \
+            -type f \
+            -name "*.jar" | wc -l)
+
+          if [ "$JAR_COUNT" -eq 0 ]; then
+            echo "ERROR: No JAR generated!"
+            exit 1
+          fi
+
+          echo "JAR verification successful."
+
+      # Step 6: Authenticate with AWS using GitHub OIDC
+      - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: arn:aws:iam::630583674003:role/github-action-push-ecr
           aws-region: ${{ env.AWS_REGION }}
 
+      # Step 7: Verify AWS identity
+      - name: Verify AWS identity
+        run: |
+          aws sts get-caller-identity
+
+      # Step 8: Login to Amazon ECR
       - name: Login to Amazon ECR
         run: |
-          aws ecr get-login-password --region $AWS_REGION |
+          aws ecr get-login-password \
+            --region "$AWS_REGION" |
           docker login \
             --username AWS \
-            --password-stdin $ECR_REGISTRY
+            --password-stdin "$ECR_REGISTRY"
 
-      - name: Build and push Docker image
+      # Step 9: Verify ECR repository exists
+      - name: Verify ECR repository
+        run: |
+          SERVICE="${{ matrix.service }}"
+
+          aws ecr describe-repositories \
+            --repository-names "$SERVICE" \
+            --region "$AWS_REGION"
+
+      # Step 10: Build Docker image
+      - name: Build Docker image
         run: |
           SERVICE="${{ matrix.service }}"
           IMAGE_TAG="${{ inputs.image_tag }}"
-          ECR_REPOSITORY="$SERVICE"
+          IMAGE_URI="$ECR_REGISTRY/$SERVICE:$IMAGE_TAG"
 
-          echo "Building $SERVICE"
+          echo "Building Docker image: $IMAGE_URI"
 
           docker build \
-            -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG \
-            -f $SERVICE/Dockerfile \
-            $SERVICE
+            --pull \
+            --file "$SERVICE/Dockerfile" \
+            --tag "$IMAGE_URI" \
+            "$SERVICE"
 
-          docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+          echo "Docker image built successfully."
 
-          echo "Successfully pushed:"
-          echo "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+      # Step 11: Push Docker image to ECR
+      - name: Push Docker image to ECR
+        run: |
+          SERVICE="${{ matrix.service }}"
+          IMAGE_TAG="${{ inputs.image_tag }}"
+          IMAGE_URI="$ECR_REGISTRY/$SERVICE:$IMAGE_TAG"
+
+          echo "Pushing image: $IMAGE_URI"
+
+          docker push "$IMAGE_URI"
+
+          echo "Image pushed successfully."
+
+      # Step 12: Verify image in ECR
+      - name: Verify image in ECR
+        run: |
+          SERVICE="${{ matrix.service }}"
+          IMAGE_TAG="${{ inputs.image_tag }}"
+
+          aws ecr describe-images \
+            --repository-name "$SERVICE" \
+            --image-ids imageTag="$IMAGE_TAG" \
+            --region "$AWS_REGION"
+
+          echo "=================================="
+          echo "$SERVICE completed successfully"
+          echo "=================================="
