@@ -1,0 +1,80 @@
+
+name: Build and Push Backend Services to ECR
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Docker image version tag (e.g., v1, v2)"
+        required: true
+        default: "v1"
+        type: string
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: us-east-1
+  AWS_ACCOUNT_ID: "630583674003"
+  ECR_REGISTRY: 630583674003.dkr.ecr.us-east-1.amazonaws.com
+
+jobs:
+  build-and-push:
+    name: Build ${{ matrix.service }}
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        service:
+          - api-gateway
+          - auth-service
+          - drug-catalog-service
+          - inventory-service
+          - manufacturing-service
+          - notification-service
+          - qc-service
+          - supplier-service
+
+    steps:
+      - name: Checkout backend repository
+        uses: actions/checkout@v4
+
+      - name: Verify GitHub execution context
+        run: |
+          echo "Repository: $GITHUB_REPOSITORY"
+          echo "Branch: $GITHUB_REF"
+          echo "Service: ${{ matrix.service }}"
+          echo "Image tag: ${{ inputs.image_tag }}"
+
+      - name: Configure AWS credentials using OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::630583674003:role/github-action-push-ecr
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        run: |
+          aws ecr get-login-password --region $AWS_REGION |
+          docker login \
+            --username AWS \
+            --password-stdin $ECR_REGISTRY
+
+      - name: Build and push Docker image
+        run: |
+          SERVICE="${{ matrix.service }}"
+          IMAGE_TAG="${{ inputs.image_tag }}"
+          ECR_REPOSITORY="$SERVICE"
+
+          echo "Building $SERVICE"
+
+          docker build \
+            -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG \
+            -f $SERVICE/Dockerfile \
+            $SERVICE
+
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+
+          echo "Successfully pushed:"
+          echo "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
